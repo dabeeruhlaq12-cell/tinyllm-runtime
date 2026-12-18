@@ -25,7 +25,6 @@ use crate::safetensors::SafeTensors;
 use crate::threadpool::{self, SyncPtr};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
-use std::sync::Arc;
 
 struct Block {
     attn_norm: Vec<f32>,
@@ -41,12 +40,13 @@ struct Block {
 pub struct Model {
     pub config: Config,
     pub format: WeightFormat,
-    embed: Arc<[f32]>,
+    /// Token embeddings, stored in the same format as the other weights (as
+    /// llama.cpp does). Rows are dequantised on lookup.
+    embed: Linear,
     blocks: Vec<Block>,
     final_norm: Vec<f32>,
-    lm_head: Linear,
-    /// True when the LM head is the f32 embedding table itself (tied weights).
-    head_shares_embed: bool,
+    /// `None` when the output projection is tied to the embedding table.
+    lm_head: Option<Linear>,
     /// cos/sin of position × frequency, `[max_positions][head_dim / 2]`.
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
@@ -134,10 +134,7 @@ impl Model {
             Linear::new(data.into(), rows, cols, format).with_context(|| names[0].0.clone())
         };
 
-        let embed: Arc<[f32]> = st
-            .get("model.embed_tokens.weight", &[vocab, h])?
-            .data
-            .into();
+        let embed = mat("model.embed_tokens.weight", vocab, h)?;
         let mut blocks = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
             let p = format!("model.layers.{i}");
@@ -166,11 +163,10 @@ impl Model {
         let final_norm = vec("model.norm.weight", h)?;
         let untied = st.contains("lm_head.weight") && !config.tie_word_embeddings;
         let lm_head = if untied {
-            mat("lm_head.weight", vocab, h)?
+            Some(mat("lm_head.weight", vocab, h)?)
         } else {
-            Linear::new(embed.clone(), vocab, h, format)?
+            None
         };
-        let head_shares_embed = !untied && format == WeightFormat::F32;
 
         // Same arithmetic as Hugging Face: inv_freq = 1 / theta^(2i / d) in f32.
         let half = hd / 2;
@@ -193,7 +189,6 @@ impl Model {
             blocks,
             final_norm,
             lm_head,
-            head_shares_embed,
             rope_cos,
             rope_sin,
         })
@@ -216,12 +211,8 @@ impl Model {
                     .sum::<usize>()
             })
             .sum();
-        let head = if self.head_shares_embed {
-            0
-        } else {
-            self.lm_head.nbytes()
-        };
-        self.embed.len() * 4 + norms + linears + head + self.final_norm.len() * 4
+        let head = self.lm_head.as_ref().map_or(0, Linear::nbytes);
+        self.embed.nbytes() + norms + linears + head + self.final_norm.len() * 4
     }
 
     pub fn new_cache(&self, capacity: usize) -> KvCache {
@@ -266,7 +257,7 @@ impl Model {
                     cfg.vocab_size
                 );
             }
-            x[t * h..(t + 1) * h].copy_from_slice(&self.embed[tok * h..(tok + 1) * h]);
+            self.embed.row(tok, &mut x[t * h..(t + 1) * h]);
         }
 
         let qkv_dim = q_dim + 2 * kv_dim;
@@ -347,7 +338,8 @@ impl Model {
         let mut normed = vec![0.0f32; m * h];
         rms_norm(rows, &self.final_norm, eps, &mut normed);
         let mut out = vec![0.0f32; m * cfg.vocab_size];
-        profile::time(Op::LmHead, || self.lm_head.forward(&normed, m, &mut out));
+        let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+        profile::time(Op::LmHead, || head.forward(&normed, m, &mut out));
         Ok(out)
     }
 
@@ -420,10 +412,11 @@ impl Model {
         });
     }
 
-    /// Embedding row for a token (used by tests).
-    pub fn embedding(&self, token: u32) -> &[f32] {
-        let h = self.config.hidden_size;
-        &self.embed[token as usize * h..(token as usize + 1) * h]
+    /// The embedding of `token`, dequantised to f32.
+    pub fn embedding(&self, token: u32) -> Vec<f32> {
+        let mut out = vec![0.0; self.config.hidden_size];
+        self.embed.row(token as usize, &mut out);
+        out
     }
 }
 

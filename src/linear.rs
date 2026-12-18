@@ -102,6 +102,29 @@ impl Linear {
         })
     }
 
+    /// Copies row `r` into `out` as f32, dequantising if needed. Used to
+    /// look up token embeddings in a (possibly quantised) table.
+    pub fn row(&self, r: usize, out: &mut [f32]) {
+        let cols = self.cols;
+        assert!(r < self.rows && out.len() == cols);
+        match &self.storage {
+            Storage::F32(w) => out.copy_from_slice(&w[r * cols..(r + 1) * cols]),
+            Storage::Q8 { qs, d } => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o = qs[r * cols + i] as f32 * d[(r * cols + i) / QK];
+                }
+            }
+            Storage::Q4 { qs, d } => {
+                let nb = cols / QK;
+                kernels::dequantize_q4(
+                    &qs[r * cols / 2..(r + 1) * cols / 2],
+                    &d[r * nb..(r + 1) * nb],
+                    out,
+                );
+            }
+        }
+    }
+
     pub fn format(&self) -> WeightFormat {
         match self.storage {
             Storage::F32(_) => WeightFormat::F32,
