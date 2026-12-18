@@ -10,10 +10,17 @@
 //! with RMSNorm, rotary position embeddings in the "rotate half" layout used
 //! by Hugging Face checkpoints, and grouped-query attention (several query
 //! heads share one key/value head).
+//!
+//! Two layout choices matter for speed. The Q, K and V projections are stored
+//! as one matrix, and so are the gate and up projections, so each runs as one
+//! parallel loop over the same (once-quantised) input. And the KV cache is
+//! head-major, `[kv_head][position][head_dim]`, so the keys a query attends to
+//! are contiguous rows that the four-row kernels can stream through.
 
 use crate::config::Config;
 use crate::kernels;
 use crate::linear::{Linear, WeightFormat};
+use crate::profile::{self, Op};
 use crate::safetensors::SafeTensors;
 use crate::threadpool::{self, SyncPtr};
 use anyhow::{bail, Context, Result};
@@ -22,13 +29,12 @@ use std::sync::Arc;
 
 struct Block {
     attn_norm: Vec<f32>,
-    wq: Linear,
-    wk: Linear,
-    wv: Linear,
+    /// Q, K and V projections stacked: `q_dim + 2 * kv_dim` rows.
+    w_qkv: Linear,
     wo: Linear,
     ffn_norm: Vec<f32>,
-    w_gate: Linear,
-    w_up: Linear,
+    /// Gate and up projections stacked: `2 * intermediate_size` rows.
+    w_gate_up: Linear,
     w_down: Linear,
 }
 
@@ -55,7 +61,8 @@ pub enum Logits {
     All,
 }
 
-/// Keys and values of every past position, per layer.
+/// Keys and values of every past position, per layer, stored head-major:
+/// `[kv_head][position][head_dim]`.
 pub struct KvCache {
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
@@ -117,6 +124,15 @@ impl Model {
             let t = st.get(name, &[rows, cols])?;
             Linear::new(t.data.into(), rows, cols, format).with_context(|| name.to_string())
         };
+        // Several matrices with the same input, stacked row-wise into one.
+        let stacked = |names: &[(String, usize)], cols: usize| -> Result<Linear> {
+            let mut data = Vec::new();
+            for (name, rows) in names {
+                data.extend(st.get(name, &[*rows, cols])?.data);
+            }
+            let rows = names.iter().map(|n| n.1).sum();
+            Linear::new(data.into(), rows, cols, format).with_context(|| names[0].0.clone())
+        };
 
         let embed: Arc<[f32]> = st
             .get("model.embed_tokens.weight", &[vocab, h])?
@@ -127,13 +143,23 @@ impl Model {
             let p = format!("model.layers.{i}");
             blocks.push(Block {
                 attn_norm: vec(&format!("{p}.input_layernorm.weight"), h)?,
-                wq: mat(&format!("{p}.self_attn.q_proj.weight"), q_dim, h)?,
-                wk: mat(&format!("{p}.self_attn.k_proj.weight"), kv_dim, h)?,
-                wv: mat(&format!("{p}.self_attn.v_proj.weight"), kv_dim, h)?,
+                w_qkv: stacked(
+                    &[
+                        (format!("{p}.self_attn.q_proj.weight"), q_dim),
+                        (format!("{p}.self_attn.k_proj.weight"), kv_dim),
+                        (format!("{p}.self_attn.v_proj.weight"), kv_dim),
+                    ],
+                    h,
+                )?,
                 wo: mat(&format!("{p}.self_attn.o_proj.weight"), h, q_dim)?,
                 ffn_norm: vec(&format!("{p}.post_attention_layernorm.weight"), h)?,
-                w_gate: mat(&format!("{p}.mlp.gate_proj.weight"), inter, h)?,
-                w_up: mat(&format!("{p}.mlp.up_proj.weight"), inter, h)?,
+                w_gate_up: stacked(
+                    &[
+                        (format!("{p}.mlp.gate_proj.weight"), inter),
+                        (format!("{p}.mlp.up_proj.weight"), inter),
+                    ],
+                    h,
+                )?,
                 w_down: mat(&format!("{p}.mlp.down_proj.weight"), h, inter)?,
             });
         }
@@ -184,7 +210,7 @@ impl Model {
             .blocks
             .iter()
             .map(|b| {
-                [&b.wq, &b.wk, &b.wv, &b.wo, &b.w_gate, &b.w_up, &b.w_down]
+                [&b.w_qkv, &b.wo, &b.w_gate_up, &b.w_down]
                     .iter()
                     .map(|l| l.nbytes())
                     .sum::<usize>()
@@ -243,44 +269,72 @@ impl Model {
             x[t * h..(t + 1) * h].copy_from_slice(&self.embed[tok * h..(tok + 1) * h]);
         }
 
+        let qkv_dim = q_dim + 2 * kv_dim;
         let mut xn = vec![0.0f32; n * h];
+        let mut qkv = vec![0.0f32; n * qkv_dim];
         let mut q = vec![0.0f32; n * q_dim];
-        let mut k = vec![0.0f32; n * kv_dim];
-        let mut v = vec![0.0f32; n * kv_dim];
         let mut attn = vec![0.0f32; n * q_dim];
         let mut proj = vec![0.0f32; n * h];
-        let mut gate = vec![0.0f32; n * inter];
-        let mut up = vec![0.0f32; n * inter];
+        let mut gate_up = vec![0.0f32; n * 2 * inter];
+        let mut act = vec![0.0f32; n * inter];
+        let pool = threadpool::global();
+        let cap = cache.capacity;
 
         for (layer, b) in self.blocks.iter().enumerate() {
             // Attention.
-            rms_norm(&x, &b.attn_norm, eps, &mut xn);
-            b.wq.forward(&xn, n, &mut q);
-            b.wk.forward(&xn, n, &mut k);
-            b.wv.forward(&xn, n, &mut v);
-            for t in 0..n {
-                let pos = start + t;
-                for head in q[t * q_dim..(t + 1) * q_dim].chunks_exact_mut(hd) {
-                    self.rope(head, pos);
+            profile::time(Op::Norm, || rms_norm(&x, &b.attn_norm, eps, &mut xn));
+            profile::time(Op::Qkv, || b.w_qkv.forward(&xn, n, &mut qkv));
+            profile::time(Op::Rope, || {
+                let (kc, vc) = (&mut cache.k[layer], &mut cache.v[layer]);
+                for t in 0..n {
+                    let pos = start + t;
+                    let row = &mut qkv[t * qkv_dim..(t + 1) * qkv_dim];
+                    let (qr, kv) = row.split_at_mut(q_dim);
+                    let (kr, vr) = kv.split_at_mut(kv_dim);
+                    for head in qr.chunks_exact_mut(hd) {
+                        self.rope(head, pos);
+                    }
+                    q[t * q_dim..(t + 1) * q_dim].copy_from_slice(qr);
+                    // Head-major cache: [kv_head][position][head_dim].
+                    for (g, head) in kr.chunks_exact_mut(hd).enumerate() {
+                        self.rope(head, pos);
+                        kc[(g * cap + pos) * hd..][..hd].copy_from_slice(head);
+                    }
+                    for (g, head) in vr.chunks_exact(hd).enumerate() {
+                        vc[(g * cap + pos) * hd..][..hd].copy_from_slice(head);
+                    }
                 }
-                for head in k[t * kv_dim..(t + 1) * kv_dim].chunks_exact_mut(hd) {
-                    self.rope(head, pos);
-                }
-            }
-            cache.k[layer][start * kv_dim..(start + n) * kv_dim].copy_from_slice(&k);
-            cache.v[layer][start * kv_dim..(start + n) * kv_dim].copy_from_slice(&v);
-            self.attention(&q, &cache.k[layer], &cache.v[layer], start, n, &mut attn);
-            b.wo.forward(&attn, n, &mut proj);
+            });
+            profile::time(Op::Attention, || {
+                self.attention(
+                    &q,
+                    &cache.k[layer],
+                    &cache.v[layer],
+                    cap,
+                    start,
+                    n,
+                    &mut attn,
+                )
+            });
+            profile::time(Op::AttnOut, || b.wo.forward(&attn, n, &mut proj));
             add_in_place(&mut x, &proj);
 
             // Feed-forward (SwiGLU).
-            rms_norm(&x, &b.ffn_norm, eps, &mut xn);
-            b.w_gate.forward(&xn, n, &mut gate);
-            b.w_up.forward(&xn, n, &mut up);
-            for (gi, ui) in gate.iter_mut().zip(&up) {
-                *gi = silu(*gi) * ui;
-            }
-            b.w_down.forward(&gate, n, &mut proj);
+            profile::time(Op::Norm, || rms_norm(&x, &b.ffn_norm, eps, &mut xn));
+            profile::time(Op::FfnUp, || b.w_gate_up.forward(&xn, n, &mut gate_up));
+            profile::time(Op::FfnAct, || {
+                let out = SyncPtr(act.as_mut_ptr());
+                pool.for_each(n, |t| {
+                    let gu = &gate_up[t * 2 * inter..(t + 1) * 2 * inter];
+                    // SAFETY: task t writes only row t of `act`.
+                    let a =
+                        unsafe { std::slice::from_raw_parts_mut(out.get().add(t * inter), inter) };
+                    for ((ai, &g), &u) in a.iter_mut().zip(&gu[..inter]).zip(&gu[inter..]) {
+                        *ai = silu(g) * u;
+                    }
+                });
+            });
+            profile::time(Op::FfnDown, || b.w_down.forward(&act, n, &mut proj));
             add_in_place(&mut x, &proj);
         }
         cache.len = start + n;
@@ -293,7 +347,7 @@ impl Model {
         let mut normed = vec![0.0f32; m * h];
         rms_norm(rows, &self.final_norm, eps, &mut normed);
         let mut out = vec![0.0f32; m * cfg.vocab_size];
-        self.lm_head.forward(&normed, m, &mut out);
+        profile::time(Op::LmHead, || self.lm_head.forward(&normed, m, &mut out));
         Ok(out)
     }
 
@@ -311,13 +365,15 @@ impl Model {
     }
 
     /// Causal attention for `n` new queries starting at position `start`,
-    /// reading keys and values for positions `0..=start + t` from the cache.
-    /// One task per (token, head) pair.
+    /// reading keys and values for positions `0..=start + t` from the
+    /// head-major cache. One task per (token, head) pair.
+    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         q: &[f32],
         kc: &[f32],
         vc: &[f32],
+        cap: usize,
         start: usize,
         n: usize,
         out: &mut [f32],
@@ -326,7 +382,6 @@ impl Model {
         let hd = cfg.head_dim();
         let n_heads = cfg.num_attention_heads;
         let group = n_heads / cfg.n_kv_heads();
-        let kv_dim = cfg.n_kv_heads() * hd;
         let scale = 1.0 / (hd as f32).sqrt();
         let k = kernels::kernels();
         debug_assert_eq!(out.len(), n * n_heads * hd);
@@ -337,17 +392,30 @@ impl Model {
             let o = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(i * hd), hd) };
             let (t, head) = (i / n_heads, i % n_heads);
             let kvh = head / group;
-            let qh = &q[t * n_heads * hd + head * hd..][..hd];
+            let qh = &q[(t * n_heads + head) * hd..][..hd];
+            let keys = &kc[kvh * cap * hd..];
+            let values = &vc[kvh * cap * hd..];
             let len = start + t + 1;
 
-            let mut scores: Vec<f32> = (0..len)
-                .map(|s| (k.dot_f32)(qh, &kc[s * kv_dim + kvh * hd..][..hd]) * scale)
-                .collect();
+            // Scores against four keys at a time, then the remainder.
+            let mut scores = vec![0.0f32; len];
+            let mut s = 0;
+            while s + 4 <= len {
+                let mut four = [0.0f32; 4];
+                (k.rows4_f32)(&keys[s * hd..(s + 4) * hd], hd, qh, &mut four);
+                for (j, v) in four.iter().enumerate() {
+                    scores[s + j] = v * scale;
+                }
+                s += 4;
+            }
+            for (j, sc) in scores.iter_mut().enumerate().skip(s) {
+                *sc = (k.dot_f32)(qh, &keys[j * hd..(j + 1) * hd]) * scale;
+            }
             softmax(&mut scores);
 
             o.fill(0.0);
             for (s, &p) in scores.iter().enumerate() {
-                (k.axpy)(p, &vc[s * kv_dim + kvh * hd..][..hd], o);
+                (k.axpy)(p, &values[s * hd..(s + 1) * hd], o);
             }
         });
     }
