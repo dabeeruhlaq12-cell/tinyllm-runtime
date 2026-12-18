@@ -14,7 +14,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 DEFAULT_REPO = "HuggingFaceTB/SmolLM2-135M"
 # Pinned commit of the model repository. Override with --revision.
-DEFAULT_REVISION = "main"
+DEFAULT_REVISION = "93efa2f097d58c2a74874c7e644dbc9b0cee75a2"
 
 
 def main():
