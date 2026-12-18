@@ -1,0 +1,11 @@
+# Python tools for verification and benchmarks (not needed to build or run
+# tinyllm). CPU-only PyTorch comes from the PyTorch index.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.16.0
+transformers==5.27.1
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub==2.8.0
+numpy==2.5.5
+regex==2026.12.10
+sentencepiece==0.2.3
