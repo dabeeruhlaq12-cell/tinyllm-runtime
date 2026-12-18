@@ -1,26 +1,47 @@
-//! x86-64 kernels using AVX2 and FMA.
+//! x86-64 kernels: AVX2 + FMA, and AVX-512 VNNI where the CPU has it.
 //!
-//! The quantised dot products use the `maddubs` trick from llama.cpp:
-//! `_mm256_maddubs_epi16` multiplies unsigned by signed bytes, so the weight
-//! is made non-negative with `sign(w, w) = |w|` and its sign is moved onto the
-//! activation with `sign(x, w)`. Products of two values in [-127, 127] summed
-//! in pairs fit in `i16` without saturating.
+//! Integer dot products need one unsigned operand: `_mm256_maddubs_epi16`
+//! (AVX2) and `_mm256_dpbusd_epi32` (VNNI) both multiply unsigned bytes by
+//! signed bytes. So the shared input vector is made non-negative, `|x|`, and
+//! its sign is moved onto each weight row, `w · sign(x)`. In the four-row
+//! kernels `|x|` is computed once per block and reused for all four rows.
+//! Products of two values in [-127, 127] summed in pairs fit in `i16`, so
+//! `maddubs` never saturates.
 
 use super::{Kernels, QK};
 use std::arch::x86_64::*;
 
-pub fn detect() -> Option<Kernels> {
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        Some(Kernels {
-            name: "avx2+fma",
-            dot_f32: |a, b| unsafe { dot_f32_avx2(a, b) },
-            dot_q8_q8: |wq, wd, xq, xd| unsafe { dot_q8_q8_avx2(wq, wd, xq, xd) },
-            dot_q4_q8: |wq, wd, xq, xd| unsafe { dot_q4_q8_avx2(wq, wd, xq, xd) },
-            axpy: |a, x, y| unsafe { axpy_avx2(a, x, y) },
-        })
-    } else {
-        None
+/// The x86 kernel sets this CPU supports, best first.
+pub fn detect() -> Vec<Kernels> {
+    let mut v = Vec::new();
+    if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
+        return v;
     }
+    let avx2 = Kernels {
+        name: "avx2",
+        dot_f32: |a, b| unsafe { dot_f32_avx2(a, b) },
+        dot_q8_q8: |wq, wd, xq, xd| unsafe { dot_q8_q8_avx2(wq, wd, xq, xd) },
+        dot_q4_q8: |wq, wd, xq, xd| unsafe { dot_q4_q8_avx2(wq, wd, xq, xd) },
+        axpy: |a, x, y| unsafe { axpy_avx2(a, x, y) },
+        rows4_f32: |w, cols, x, out| unsafe { rows4_f32_avx2(w, cols, x, out) },
+        rows4_q8: |w, wd, cols, xq, xd, out| unsafe { rows4_q8_avx2(w, wd, cols, xq, xd, out) },
+        rows4_q4: |w, wd, cols, xq, xd, out| unsafe { rows4_q4_avx2(w, wd, cols, xq, xd, out) },
+    };
+    if is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512vl")
+        && is_x86_feature_detected!("avx512vnni")
+    {
+        v.push(Kernels {
+            name: "avx512vnni",
+            rows4_f32: |w, cols, x, out| unsafe { rows4_f32_avx512(w, cols, x, out) },
+            rows4_q8: |w, wd, cols, xq, xd, out| unsafe { rows4_q8_vnni(w, wd, cols, xq, xd, out) },
+            rows4_q4: |w, wd, cols, xq, xd, out| unsafe { rows4_q4_vnni(w, wd, cols, xq, xd, out) },
+            ..avx2
+        });
+    }
+    v.push(avx2);
+    v
 }
 
 #[inline]
@@ -127,4 +148,190 @@ unsafe fn dot_q4_q8_avx2(wq: &[u8], wd: &[f32], xq: &[i8], xd: &[f32]) -> f32 {
         acc = _mm256_fmadd_ps(_mm256_set1_ps(wd[b] * xd[b]), p, acc);
     }
     hsum_ps(acc)
+}
+
+// ---------------------------------------------------------------------------
+// Four-row kernels, AVX2.
+// ---------------------------------------------------------------------------
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rows4_f32_avx2(w: &[f32], cols: usize, x: &[f32], out: &mut [f32; 4]) {
+    debug_assert!(w.len() >= 4 * cols && x.len() >= cols);
+    let (pw, px) = (w.as_ptr(), x.as_ptr());
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut i = 0;
+    while i + 8 <= cols {
+        let xv = _mm256_loadu_ps(px.add(i));
+        for (r, a) in acc.iter_mut().enumerate() {
+            *a = _mm256_fmadd_ps(_mm256_loadu_ps(pw.add(r * cols + i)), xv, *a);
+        }
+        i += 8;
+    }
+    for r in 0..4 {
+        let mut sum = hsum_ps(acc[r]);
+        for j in i..cols {
+            sum += w[r * cols + j] * x[j];
+        }
+        out[r] = sum;
+    }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rows4_q8_avx2(
+    w: &[i8],
+    wd: &[f32],
+    cols: usize,
+    xq: &[i8],
+    xd: &[f32],
+    out: &mut [f32; 4],
+) {
+    let nb = cols / QK;
+    debug_assert!(w.len() >= 4 * cols && wd.len() >= 4 * nb && xq.len() >= cols && xd.len() >= nb);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for b in 0..nb {
+        let x = _mm256_loadu_si256(xq.as_ptr().add(b * QK) as *const __m256i);
+        let ax = _mm256_sign_epi8(x, x);
+        let dx = *xd.get_unchecked(b);
+        for (r, a) in acc.iter_mut().enumerate() {
+            let wv = _mm256_loadu_si256(w.as_ptr().add(r * cols + b * QK) as *const __m256i);
+            let p = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(wv, x)), ones);
+            let scale = _mm256_set1_ps(*wd.get_unchecked(r * nb + b) * dx);
+            *a = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(p), *a);
+        }
+    }
+    for r in 0..4 {
+        out[r] = hsum_ps(acc[r]);
+    }
+}
+
+/// Unpacks one Q4_0 block (16 bytes) to 32 signed bytes in [-8, 7].
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn unpack_q4(p: *const u8) -> __m256i {
+    let packed = _mm_loadu_si128(p as *const __m128i);
+    let mask = _mm_set1_epi8(0x0f);
+    let lo = _mm_and_si128(packed, mask);
+    let hi = _mm_and_si128(_mm_srli_epi16::<4>(packed), mask);
+    _mm256_sub_epi8(_mm256_set_m128i(hi, lo), _mm256_set1_epi8(8))
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rows4_q4_avx2(
+    w: &[u8],
+    wd: &[f32],
+    cols: usize,
+    xq: &[i8],
+    xd: &[f32],
+    out: &mut [f32; 4],
+) {
+    let nb = cols / QK;
+    debug_assert!(w.len() >= 2 * cols && wd.len() >= 4 * nb && xq.len() >= cols && xd.len() >= nb);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for b in 0..nb {
+        let x = _mm256_loadu_si256(xq.as_ptr().add(b * QK) as *const __m256i);
+        let ax = _mm256_sign_epi8(x, x);
+        let dx = *xd.get_unchecked(b);
+        for (r, a) in acc.iter_mut().enumerate() {
+            let wv = unpack_q4(w.as_ptr().add(r * cols / 2 + b * QK / 2));
+            let p = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(wv, x)), ones);
+            let scale = _mm256_set1_ps(*wd.get_unchecked(r * nb + b) * dx);
+            *a = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(p), *a);
+        }
+    }
+    for r in 0..4 {
+        out[r] = hsum_ps(acc[r]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Four-row kernels, AVX-512. The integer ones use VNNI's `vpdpbusd`, which
+// does the multiply, the pairwise adds and the accumulation in one
+// instruction, on 256-bit vectors so that one block of 32 is one register
+// and each block keeps its own scale.
+// ---------------------------------------------------------------------------
+
+#[target_feature(enable = "avx512f")]
+unsafe fn rows4_f32_avx512(w: &[f32], cols: usize, x: &[f32], out: &mut [f32; 4]) {
+    debug_assert!(w.len() >= 4 * cols && x.len() >= cols);
+    let (pw, px) = (w.as_ptr(), x.as_ptr());
+    let mut acc = [_mm512_setzero_ps(); 4];
+    let mut i = 0;
+    while i + 16 <= cols {
+        let xv = _mm512_loadu_ps(px.add(i));
+        for (r, a) in acc.iter_mut().enumerate() {
+            *a = _mm512_fmadd_ps(_mm512_loadu_ps(pw.add(r * cols + i)), xv, *a);
+        }
+        i += 16;
+    }
+    for r in 0..4 {
+        let mut sum = _mm512_reduce_add_ps(acc[r]);
+        for j in i..cols {
+            sum += w[r * cols + j] * x[j];
+        }
+        out[r] = sum;
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma")]
+unsafe fn rows4_q8_vnni(
+    w: &[i8],
+    wd: &[f32],
+    cols: usize,
+    xq: &[i8],
+    xd: &[f32],
+    out: &mut [f32; 4],
+) {
+    let nb = cols / QK;
+    debug_assert!(w.len() >= 4 * cols && wd.len() >= 4 * nb && xq.len() >= cols && xd.len() >= nb);
+    let zero = _mm256_setzero_si256();
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for b in 0..nb {
+        let x = _mm256_loadu_si256(xq.as_ptr().add(b * QK) as *const __m256i);
+        let ax = _mm256_abs_epi8(x);
+        let neg = _mm256_movepi8_mask(x);
+        let dx = *xd.get_unchecked(b);
+        for (r, a) in acc.iter_mut().enumerate() {
+            let wv = _mm256_loadu_si256(w.as_ptr().add(r * cols + b * QK) as *const __m256i);
+            let sw = _mm256_mask_sub_epi8(wv, neg, zero, wv);
+            let p = _mm256_dpbusd_epi32(zero, ax, sw);
+            let scale = _mm256_set1_ps(*wd.get_unchecked(r * nb + b) * dx);
+            *a = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(p), *a);
+        }
+    }
+    for r in 0..4 {
+        out[r] = hsum_ps(acc[r]);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma")]
+unsafe fn rows4_q4_vnni(
+    w: &[u8],
+    wd: &[f32],
+    cols: usize,
+    xq: &[i8],
+    xd: &[f32],
+    out: &mut [f32; 4],
+) {
+    let nb = cols / QK;
+    debug_assert!(w.len() >= 2 * cols && wd.len() >= 4 * nb && xq.len() >= cols && xd.len() >= nb);
+    let zero = _mm256_setzero_si256();
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for b in 0..nb {
+        let x = _mm256_loadu_si256(xq.as_ptr().add(b * QK) as *const __m256i);
+        let ax = _mm256_abs_epi8(x);
+        let neg = _mm256_movepi8_mask(x);
+        let dx = *xd.get_unchecked(b);
+        for (r, a) in acc.iter_mut().enumerate() {
+            let wv = unpack_q4(w.as_ptr().add(r * cols / 2 + b * QK / 2));
+            let sw = _mm256_mask_sub_epi8(wv, neg, zero, wv);
+            let p = _mm256_dpbusd_epi32(zero, ax, sw);
+            let scale = _mm256_set1_ps(*wd.get_unchecked(r * nb + b) * dx);
+            *a = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(p), *a);
+        }
+    }
+    for r in 0..4 {
+        out[r] = hsum_ps(acc[r]);
+    }
 }

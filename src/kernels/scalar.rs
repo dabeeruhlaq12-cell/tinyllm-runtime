@@ -8,7 +8,40 @@ pub const KERNELS: Kernels = Kernels {
     dot_q8_q8,
     dot_q4_q8,
     axpy,
+    rows4_f32,
+    rows4_q8,
+    rows4_q4,
 };
+
+pub fn rows4_f32(w: &[f32], cols: usize, x: &[f32], out: &mut [f32; 4]) {
+    for (r, o) in out.iter_mut().enumerate() {
+        *o = dot_f32(&w[r * cols..(r + 1) * cols], x);
+    }
+}
+
+pub fn rows4_q8(w: &[i8], wd: &[f32], cols: usize, xq: &[i8], xd: &[f32], out: &mut [f32; 4]) {
+    let nb = cols / QK;
+    for (r, o) in out.iter_mut().enumerate() {
+        *o = dot_q8_q8(
+            &w[r * cols..(r + 1) * cols],
+            &wd[r * nb..(r + 1) * nb],
+            xq,
+            xd,
+        );
+    }
+}
+
+pub fn rows4_q4(w: &[u8], wd: &[f32], cols: usize, xq: &[i8], xd: &[f32], out: &mut [f32; 4]) {
+    let nb = cols / QK;
+    for (r, o) in out.iter_mut().enumerate() {
+        *o = dot_q4_q8(
+            &w[r * cols / 2..(r + 1) * cols / 2],
+            &wd[r * nb..(r + 1) * nb],
+            xq,
+            xd,
+        );
+    }
+}
 
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     // Eight independent partial sums let the compiler keep several

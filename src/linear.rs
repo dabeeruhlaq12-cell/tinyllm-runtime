@@ -54,7 +54,7 @@ pub struct Linear {
 
 /// Rows handed to one task. Small enough to balance load across threads,
 /// large enough that scheduling overhead stays negligible.
-const ROWS_PER_TASK: usize = 16;
+const ROWS_PER_TASK: usize = 32;
 
 impl Linear {
     pub fn new(data: Arc<[f32]>, rows: usize, cols: usize, format: WeightFormat) -> Result<Self> {
@@ -137,7 +137,20 @@ impl Linear {
             _ => {
                 let mut xq = vec![0i8; n * cols];
                 let mut xd = vec![0f32; n * cols / QK];
-                kernels::quantize_q8(x, &mut xq, &mut xd);
+                if n == 1 {
+                    kernels::quantize_q8(x, &mut xq, &mut xd);
+                } else {
+                    let (pq, pd) = (SyncPtr(xq.as_mut_ptr()), SyncPtr(xd.as_mut_ptr()));
+                    threadpool::global().for_each(n, |t| {
+                        // SAFETY: task t writes only token t's quants and scales.
+                        let q =
+                            unsafe { std::slice::from_raw_parts_mut(pq.get().add(t * cols), cols) };
+                        let d = unsafe {
+                            std::slice::from_raw_parts_mut(pd.get().add(t * cols / QK), cols / QK)
+                        };
+                        kernels::quantize_q8(&x[t * cols..(t + 1) * cols], q, d);
+                    });
+                }
                 (xq, xd)
             }
         };
@@ -147,7 +160,47 @@ impl Linear {
         threadpool::global().for_each(n_tasks, |task| {
             let r0 = task * ROWS_PER_TASK;
             let r1 = (r0 + ROWS_PER_TASK).min(rows);
-            for r in r0..r1 {
+            // SAFETY (for both writes below): element (t, r) is written by
+            // exactly one task, the one that owns row r, and `out` outlives
+            // the parallel loop.
+            let write = |t: usize, r: usize, v: f32| unsafe { *ptr.get().add(t * rows + r) = v };
+
+            // Groups of four rows: each weight row is read once per group
+            // and stays in L1 cache while we walk over the n inputs.
+            let mut r = r0;
+            while r + 4 <= r1 {
+                let mut o = [0.0f32; 4];
+                for t in 0..n {
+                    let xs = t * cols..(t + 1) * cols;
+                    match &self.storage {
+                        Storage::F32(w) => {
+                            (k.rows4_f32)(&w[r * cols..(r + 4) * cols], cols, &x[xs], &mut o)
+                        }
+                        Storage::Q8 { qs, d } => (k.rows4_q8)(
+                            &qs[r * cols..(r + 4) * cols],
+                            &d[r * nb..(r + 4) * nb],
+                            cols,
+                            &xq[xs],
+                            &xd[t * nb..(t + 1) * nb],
+                            &mut o,
+                        ),
+                        Storage::Q4 { qs, d } => (k.rows4_q4)(
+                            &qs[r * cols / 2..(r + 4) * cols / 2],
+                            &d[r * nb..(r + 4) * nb],
+                            cols,
+                            &xq[xs],
+                            &xd[t * nb..(t + 1) * nb],
+                            &mut o,
+                        ),
+                    }
+                    for (i, &v) in o.iter().enumerate() {
+                        write(t, r + i, v);
+                    }
+                }
+                r += 4;
+            }
+            // Leftover rows, one at a time.
+            for r in r..r1 {
                 for t in 0..n {
                     let v = match &self.storage {
                         Storage::F32(w) => {
@@ -166,9 +219,7 @@ impl Linear {
                             &xd[t * nb..(t + 1) * nb],
                         ),
                     };
-                    // SAFETY: element (t, r) is written by exactly one task,
-                    // the one that owns row r, and `out` outlives the loop.
-                    unsafe { *ptr.get().add(t * rows + r) = v };
+                    write(t, r, v);
                 }
             }
         });

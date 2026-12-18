@@ -15,6 +15,18 @@ fn main() {
         "kernels: {}, threads: {threads}",
         tinyllm::kernels::kernels().name
     );
+    let pool = tinyllm::threadpool::global();
+    let iters = 20_000;
+    let t = Instant::now();
+    for _ in 0..iters {
+        pool.for_each(threads * 4, |i| {
+            std::hint::black_box(i);
+        });
+    }
+    println!(
+        "empty parallel loop: {:.2} us",
+        t.elapsed().as_secs_f64() / iters as f64 * 1e6
+    );
     for &(rows, cols) in &[(1536usize, 576usize), (576, 1536), (49152, 576)] {
         let w: Vec<f32> = (0..rows * cols)
             .map(|i| ((i * 2654435761) % 1000) as f32 / 1000.0 - 0.5)

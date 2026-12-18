@@ -13,6 +13,37 @@ pub fn detect() -> Option<Kernels> {
         dot_q8_q8: |wq, wd, xq, xd| unsafe { dot_q8_q8_neon(wq, wd, xq, xd) },
         dot_q4_q8: |wq, wd, xq, xd| unsafe { dot_q4_q8_neon(wq, wd, xq, xd) },
         axpy: |a, x, y| unsafe { axpy_neon(a, x, y) },
+        rows4_f32: |w, cols, x, out| {
+            for (r, o) in out.iter_mut().enumerate() {
+                *o = unsafe { dot_f32_neon(&w[r * cols..(r + 1) * cols], x) };
+            }
+        },
+        rows4_q8: |w, wd, cols, xq, xd, out| {
+            let nb = cols / QK;
+            for (r, o) in out.iter_mut().enumerate() {
+                *o = unsafe {
+                    dot_q8_q8_neon(
+                        &w[r * cols..(r + 1) * cols],
+                        &wd[r * nb..(r + 1) * nb],
+                        xq,
+                        xd,
+                    )
+                };
+            }
+        },
+        rows4_q4: |w, wd, cols, xq, xd, out| {
+            let nb = cols / QK;
+            for (r, o) in out.iter_mut().enumerate() {
+                *o = unsafe {
+                    dot_q4_q8_neon(
+                        &w[r * cols / 2..(r + 1) * cols / 2],
+                        &wd[r * nb..(r + 1) * nb],
+                        xq,
+                        xd,
+                    )
+                };
+            }
+        },
     })
 }
 
