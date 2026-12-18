@@ -62,6 +62,14 @@ enum Command {
         #[arg(long)]
         add_special_tokens: bool,
     },
+    /// Decode token ids. Reads one JSON array of ids per line from stdin and
+    /// writes one JSON string per line.
+    Detokenize {
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(long)]
+        skip_special_tokens: bool,
+    },
     /// Write the logits for every position of a prompt to a .npy file.
     Logits {
         #[command(flatten)]
@@ -206,6 +214,22 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Detokenize {
+            model,
+            skip_special_tokens,
+        } => {
+            let tok = tokenizer(&model)?;
+            let mut stdout = std::io::stdout().lock();
+            for line in std::io::stdin().lock().lines() {
+                let ids: Vec<u32> = serde_json::from_str(&line?)
+                    .context("each line must be a JSON array of ids")?;
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string(&tok.decode(&ids, skip_special_tokens))?
+                )?;
+            }
+        }
         Command::Logits {
             model: margs,
             ids,
@@ -277,6 +301,9 @@ fn main() -> Result<()> {
                     }
                     tg.push(gen_tokens as f64 / t.elapsed().as_secs_f64());
                 }
+            }
+            if tinyllm::profile::enabled() {
+                eprint!("{}", tinyllm::profile::report());
             }
             let (pp_mean, pp_sd) = mean_sd(&pp);
             let (tg_mean, tg_sd) = mean_sd(&tg);

@@ -23,6 +23,7 @@ pub mod kernels;
 pub mod linear;
 pub mod model;
 pub mod npy;
+pub mod profile;
 pub mod safetensors;
 pub mod sampler;
 pub mod threadpool;
